@@ -1,378 +1,648 @@
-name: Fancy Tools Builder
+name: TOOLS BUILD
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.github/workflows/fancy-tools-builder.yml'
-
+permissions:
+  contents: read
 jobs:
-  build-tools:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
         with:
-          fetch-depth: 0
+          distribution: temurin
+          java-version: '21'
 
-      - name: Download Fancy-AI APK
-        run: |
-          gh release download --repo Mr-J-369/Fancy-AI --pattern "*.apk" --dir .
-          ls -lh *.apk
+      - name: 1 Get APK
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract and modify APK
         run: |
-          APK=$(ls *.apk | head -1)
-          mkdir -p apk_work
-          cp "$APK" apk_work/base.apk
-          cd apk_work
-          unzip -q base.apk -d extracted
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
+          mkdir -p base
+          ok=0
+          for T in Base base; do
+            if gh release download "$T" -R "$GITHUB_REPOSITORY" -p '*.apk' -D base --clobber 2>/dev/null; then ok=1; break; fi
+          done
+          if [ "$ok" = "0" ]; then echo "NO APK FOUND"; exit 1; fi
+          cp "$(ls base/*.apk | head -1)" base/base.apk
+          ls -l base/base.apk
 
-      - name: Build tools APK
+      - name: 2 Get tools
         run: |
-          mkdir -p tools_build/com/mrj/fancyai/tools
-          
-          # Create FancyToolsActivity with all features
-          cat > tools_build/com/mrj/fancyai/tools/FancyToolsActivity.kt << 'KOTLIN_EOF'
+          set -e
+          curl -fL -o apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          AJ=$(ls "$SDK"/platforms/android-*/android.jar | sort -V | tail -1)
+          BT=$(dirname "$(ls "$SDK"/build-tools/*/d8 | sort -V | tail -1)")
+          echo "AJ=$AJ" >> $GITHUB_ENV
+          echo "BT=$BT" >> $GITHUB_ENV
+          kotlinc -version 2>&1 | head -2
+
+      - name: 3 Write MaskView
+        run: |
+          set -e
+          mkdir -p src
+          cat > src/MaskView.kt <<'KOT'
           package com.mrj.fancyai.tools
+          import android.content.Context
+          import android.graphics.*
+          import android.view.MotionEvent
+          import android.view.View
+          class MaskView(c: Context) : View(c) {
+              var photo: Bitmap? = null
+              var mask: Bitmap? = null
+              private var mc: Canvas? = null
+              private val p = Paint()
+              var erase = false
+              var brush = 60f
+              private var lx = 0f
+              private var ly = 0f
+              private val un = arrayListOf(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
+              init {
+                  un.clear()
+                  p.color = Color.WHITE
+                  p.style = Paint.Style.STROKE
+                  p.strokeCap = Paint.Cap.ROUND
+                  p.strokeWidth = 60f
+              }
+              fun load(b: Bitmap) {
+                  photo = b.copy(Bitmap.Config.ARGB_8888, true)
+                  mask = Bitmap.createBitmap(b.width, b.height, Bitmap.Config.ARGB_8888)
+                  mc = Canvas(mask!!)
+                  mc!!.drawColor(Color.BLACK)
+                  un.clear()
+                  invalidate()
+              }
+              fun undo() {
+                  if (un.isNotEmpty()) {
+                      val b = un.removeAt(un.size - 1)
+                      mask = b.copy(Bitmap.Config.ARGB_8888, true)
+                      mc = Canvas(mask!!)
+                      invalidate()
+                  }
+              }
+              fun clear() { mc?.drawColor(Color.BLACK); invalidate() }
+              fun out(w: Int, h: Int): Bitmap { return Bitmap.createScaledBitmap(mask!!, w, h, true) }
+              override fun onDraw(cv: Canvas) {
+                  val ph = photo ?: return
+                  val s = Math.min(width.toFloat() / ph.width, height.toFloat() / ph.height)
+                  val m = Matrix()
+                  m.postScale(s, s)
+                  m.postTranslate((width - ph.width * s) / 2f, (height - ph.height * s) / 2f)
+                  cv.drawBitmap(ph, m, null)
+                  val ov = Bitmap.createScaledBitmap(mask!!, ph.width, ph.height, true)
+                  val tint = Paint()
+                  tint.alpha = 130
+                  tint.colorFilter = PorterDuffColorFilter(Color.RED, PorterDuff.Mode.SRC_IN)
+                  cv.drawBitmap(ov, m, tint)
+              }
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  val ph = photo ?: return false
+                  val s = Math.min(width.toFloat() / ph.width, height.toFloat() / ph.height)
+                  val x = (e.x - (width - ph.width * s) / 2f) / s
+                  val y = (e.y - (height - ph.height * s) / 2f) / s
+                  p.strokeWidth = brush
+                  p.color = if (erase) Color.BLACK else Color.WHITE
+                  if (e.action == MotionEvent.ACTION_DOWN) {
+                      mask?.let { un.add(it.copy(Bitmap.Config.ARGB_8888, false)) }
+                      if (un.size > 4) un.removeAt(0)
+                      lx = x; ly = y
+                      mc?.drawPoint(x, y, p)
+                  } else if (e.action == MotionEvent.ACTION_MOVE) {
+                      mc?.drawLine(lx, ly, x, y, p)
+                      lx = x; ly = y
+                  }
+                  invalidate()
+                  return true
+              }
+          }
+          KOT
 
+      - name: 4 Write Tools activity
+        run: |
+          set -e
+          cat > src/FancyToolsActivity.kt <<'KOT'
+          package com.mrj.fancyai.tools
           import android.app.Activity
+          import android.content.ComponentName
           import android.content.Context
           import android.content.Intent
+          import android.content.ServiceConnection
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Binder
           import android.os.Bundle
-          import android.view.View
+          import android.os.IBinder
+          import android.os.Parcel
+          import android.provider.DocumentsContract
           import android.widget.Button
+          import android.widget.EditText
           import android.widget.LinearLayout
           import android.widget.ScrollView
           import android.widget.TextView
           import android.widget.Toast
-
-          class FancyToolsActivity : Activity() {
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  
-                  val scroll = ScrollView(this)
-                  val layout = LinearLayout(this)
-                  layout.orientation = LinearLayout.VERTICAL
-                  layout.setPadding(32, 32, 32, 32)
-                  
-                  val title = TextView(this)
-                  title.text = "Fancy Tools - Image Editing Suite"
-                  title.textSize = 24f
-                  layout.addView(title)
-                  
-                  addButton(layout, "MASK EDITOR\nPaint-only selective editing") {
-                      startActivity(Intent(this, MaskEditorActivity::class.java))
-                  }
-                  
-                  addButton(layout, "LoRA STACK\nApply multiple LoRAs") {
-                      startActivity(Intent(this, LoraStackActivity::class.java))
-                  }
-                  
-                  addButton(layout, "REFERENCE IMAGES\nUse guide images") {
-                      startActivity(Intent(this, ReferenceImagesActivity::class.java))
-                  }
-                  
-                  addButton(layout, "MODEL SWITCHER\nChange generation model") {
-                      startActivity(Intent(this, ModelSwitcherActivity::class.java))
-                  }
-                  
-                  addButton(layout, "IMAGE MOVER\nMove images between folders") {
-                      startActivity(Intent(this, ImageMoverActivity::class.java))
-                  }
-                  
-                  addButton(layout, "STORAGE CONFIG\nSD card settings") {
-                      startActivity(Intent(this, StorageConfigActivity::class.java))
-                  }
-                  
-                  scroll.addView(layout)
-                  setContentView(scroll)
-              }
-              
-              private fun addButton(layout: LinearLayout, text: String, onClick: () -> Unit) {
-                  val button = Button(this)
-                  button.text = text
-                  button.textSize = 16f
-                  button.setPadding(16, 24, 16, 24)
-                  button.setOnClickListener { onClick() }
-                  
-                  val params = LinearLayout.LayoutParams(
-                      LinearLayout.LayoutParams.MATCH_PARENT,
-                      LinearLayout.LayoutParams.WRAP_CONTENT
-                  )
-                  params.topMargin = 16
-                  layout.addView(button, params)
-              }
-          }
-          KOTLIN_EOF
-
-          # Create MaskEditorActivity
-          cat > tools_build/com/mrj/fancyai/tools/MaskEditorActivity.kt << 'KOTLIN_EOF'
-          package com.mrj.fancyai.tools
-
-          import android.app.Activity
-          import android.graphics.Bitmap
-          import android.graphics.Canvas
-          import android.graphics.Color
-          import android.graphics.Paint
-          import android.graphics.Path
-          import android.os.Bundle
-          import android.view.MotionEvent
-          import android.view.View
-          import android.widget.Button
-          import android.widget.ImageView
-          import android.widget.LinearLayout
-          import android.widget.SeekBar
-          import android.widget.TextView
-          import android.widget.Toast
           import java.io.File
           import java.io.FileOutputStream
-
-          class MaskEditorActivity : Activity() {
-              private var sourceBitmap: Bitmap? = null
-              private var maskBitmap: Bitmap? = null
-              private var canvas: Canvas? = null
-              private var paint: Paint = Paint()
-              private var path: Path = Path()
-              private var brushSize: Float = 50f
-              
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  
-                  val layout = LinearLayout(this)
-                  layout.orientation = LinearLayout.VERTICAL
-                  layout.setPadding(16, 16, 16, 16)
-                  
-                  val title = TextView(this)
-                  title.text = "Mask Editor - Paint to edit"
-                  title.textSize = 20f
-                  layout.addView(title)
-                  
-                  val imageView = object : View(this) {
-                      init {
-                          setOnTouchListener { _, event ->
-                              val x = event.x
-                              val y = event.y
-                              
-                              when (event.action) {
-                                  MotionEvent.ACTION_DOWN -> {
-                                      path = Path()
-                                      path.moveTo(x, y)
-                                  }
-                                  MotionEvent.ACTION_MOVE -> {
-                                      path.lineTo(x, y)
-                                      maskBitmap?.let { mask ->
-                                          canvas = Canvas(mask)
-                                          canvas?.drawPath(path, paint)
-                                          invalidate()
-                                      }
-                                  }
-                                  MotionEvent.ACTION_UP -> {
-                                      canvas?.drawPath(path, paint)
-                                      invalidate()
-                                  }
+          import java.lang.reflect.InvocationHandler
+          import java.lang.reflect.Proxy
+          class FancyToolsActivity : Activity() {
+              private lateinit var root: LinearLayout
+              private lateinit var log: TextView
+              private var sel: File? = null
+              private var target = "Generated"
+              private var modelDir = ""
+              private var conn: ServiceConnection? = null
+              private var sdTree: Uri? = null
+              private val loras = arrayListOf("")
+              private val strengths = arrayListOf(0f)
+              private val refs = arrayListOf("")
+              private val SVC = "com.mrj.fancyai.service.ImageService"
+              private val ITF = "com.mrj.fancyai.service.IImageService"
+              private val CB = "com.mrj.fancyai.service.IImageCallback"
+              private val MAIN = "com.mrj.fancyai.MainActivity"
+              private val SP = "fancy_tools"
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  loras.clear(); strengths.clear(); refs.clear()
+                  val sv = ScrollView(this)
+                  root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(20, 20, 20, 20)
+                  sv.addView(root)
+                  setContentView(sv)
+                  title = "Fancy Tools"
+                  val saved = getSharedPreferences(SP, Context.MODE_PRIVATE).getString("sd", null)
+                  if (saved != null) sdTree = Uri.parse(saved)
+                  add("0  OPEN FANCY AI") { openMain() }
+                  add("1  List Generated photos") { scan() }
+                  add("2  Choose her folder") { folders() }
+                  add("3  MOVE photo there") { move() }
+                  add("4  Free RAM") { bind { s2 -> invoke(s2, "unloadModels"); say("unloaded") } }
+                  add("5  Choose image model") { models() }
+                  add("6  LoRA stack") { loraPicker() }
+                  add("7  Reference images") { refPicker() }
+                  add("8  MASK EDITOR") { editor() }
+                  add("9  Her look + selfie brain") { persona() }
+                  add("10  PICK SD FOLDER") { pickSd() }
+                  add("11  BACKUP to SD") { Thread { doBackup() }.start() }
+                  add("12  RESTORE from SD") { Thread { doRestore() }.start() }
+                  add("13  SD status") { sdStatus() }
+                  log = TextView(this)
+                  log.setTextColor(Color.DKGRAY)
+                  root.addView(log)
+                  say("Fancy Tools ready")
+                  if (sdTree != null) say("SD folder saved") else say("no SD folder yet")
+              }
+              private fun say(t: String) { runOnUiThread { log.append(t); log.append(10.toChar()) } }
+              private fun toast(t: String) { Toast.makeText(this, t, Toast.LENGTH_SHORT).show() }
+              private fun add(t: String, f: () -> Unit) {
+                  val b = Button(this)
+                  b.text = t
+                  b.setOnClickListener { try { f() } catch (e: Throwable) { say("ERR " + e) } }
+                  root.addView(b)
+              }
+              private fun fld(h: String, v: String): EditText {
+                  val e = EditText(this); e.hint = h; e.setText(v); root.addView(e); return e
+              }
+              private fun openMain() {
+                  val i = Intent()
+                  i.setClassName(packageName, MAIN)
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  startActivity(i)
+              }
+              private fun media(): File { return File(filesDir, "media") }
+              private fun work(): File { return File(cacheDir, "image_service").apply { mkdirs() } }
+              private fun pics(d: File) = (d.listFiles() ?: emptyArray())
+                  .filter { it.isFile && it.extension.lowercase() in listOf("jpg", "jpeg", "png", "webp") }
+                  .sortedByDescending { it.lastModified() }
+              private fun dest(): File {
+                  val d = if (target == "Generated") File(media(), "Generated") else File(File(media(), "characters"), target)
+                  d.mkdirs(); return d
+              }
+              private fun loadSmall(f: File): Bitmap? {
+                  val o = BitmapFactory.Options()
+                  o.inJustDecodeBounds = true
+                  BitmapFactory.decodeFile(f.path, o)
+                  var s = 1
+                  while (maxOf(o.outWidth, o.outHeight) / s > 1024) s *= 2
+                  val d = BitmapFactory.Options()
+                  d.inSampleSize = s
+                  d.inPreferredConfig = Bitmap.Config.ARGB_8888
+                  return BitmapFactory.decodeFile(f.path, d)
+              }
+              private fun scan() {
+                  val l = pics(File(media(), "Generated"))
+                  say("Generated: " + l.size)
+                  for (i in 0 until minOf(l.size, 30)) {
+                      val f = l[i]
+                      add("[" + i + "] " + f.name) { sel = f; toast(f.name) }
+                  }
+              }
+              private fun folders() {
+                  val cr = File(media(), "characters")
+                  cr.mkdirs()
+                  add("to Generated") { target = "Generated"; toast("Generated") }
+                  for (d in cr.listFiles() ?: emptyArray()) if (d.isDirectory) add("to " + d.name) { target = d.name; toast(d.name) }
+              }
+              private fun move() {
+                  val f = sel ?: run { toast("pick photo"); return }
+                  val d = dest()
+                  val b = f.nameWithoutExtension
+                  val fam = (f.parentFile.listFiles() ?: emptyArray()).filter { it.name.startsWith(b) }
+                  var n = 0
+                  for (x in fam) {
+                      val to = File(d, x.name)
+                      if (x.renameTo(to)) n++ else { x.copyTo(to, true); x.delete(); n++ }
+                  }
+                  say("moved " + n + " to " + target)
+                  toast("Moved. Reopen Gallery.")
+              }
+              private fun models() {
+                  for (d in File(filesDir, "sd_models").listFiles() ?: emptyArray())
+                      if (d.isDirectory && !d.name.startsWith(".")) add("MODEL " + d.name) { modelDir = d.path; toast(d.name) }
+              }
+              private fun loraPicker() {
+                  val found = arrayListOf(File(""))
+                  found.clear()
+                  fun walk(d: File, k: Int) {
+                      if (k > 5 || !d.isDirectory) return
+                      for (f in d.listFiles() ?: emptyArray()) {
+                          if (f.isFile && f.extension.lowercase() == "safetensors") found.add(f)
+                          else if (f.isDirectory) walk(f, k + 1)
+                      }
+                  }
+                  walk(File(filesDir, "loras"), 0)
+                  say("LoRAs found: " + found.size)
+                  val st = fld("strength", "0.8")
+                  for (f in found) add("LORA " + f.parentFile.name + "/" + f.name) {
+                      loras.add(f.path)
+                      strengths.add(st.text.toString().toFloatOrNull() ?: 0.8f)
+                      say("stack=" + loras.size)
+                  }
+                  add("clear LoRAs") { loras.clear(); strengths.clear(); say("cleared") }
+              }
+              private fun refPicker() {
+                  val l = pics(dest()) + pics(File(media(), "Generated"))
+                  say("tap up to 4 refs")
+                  for (i in 0 until minOf(l.size, 20)) {
+                      val f = l[i]
+                      add("REF " + f.name) { if (refs.size < 4) { refs.add(f.path); say("refs=" + refs.size) } }
+                  }
+                  add("clear refs") { refs.clear(); say("cleared") }
+              }
+              private fun invoke(svc: Any, name: String) {
+                  svc.javaClass.methods.first { it.name == name && it.parameterTypes.isEmpty() }.invoke(svc)
+              }
+              private fun bind(f: (Any) -> Unit) {
+                  conn?.let { runCatching { unbindService(it) } }
+                  val c = object : ServiceConnection {
+                      override fun onServiceConnected(n: ComponentName?, b: IBinder?) {
+                          try {
+                              val itf = Class.forName(ITF)
+                              val stub = itf.declaredClasses.first { it.simpleName == "Stub" }
+                              val svc = stub.getMethod("asInterface", IBinder::class.java).invoke(null, b)
+                              f(svc!!)
+                          } catch (e: Throwable) { say("bind ERR " + e) }
+                      }
+                      override fun onServiceDisconnected(n: ComponentName?) {}
+                  }
+                  conn = c
+                  val i = Intent()
+                  i.setClassName(packageName, SVC)
+                  if (!bindService(i, c, Context.BIND_AUTO_CREATE)) say("bind failed")
+              }
+              private fun callback(done: (String?) -> Unit, err: (String?) -> Unit): Any {
+                  val b = object : Binder() {
+                      override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                          try {
+                              data.enforceInterface(CB)
+                              if (code == 1) say("progress " + data.readInt() + "%")
+                              else if (code == 3) { val p = data.readString(); data.readInt(); data.readInt(); done(p) }
+                              else if (code == 4) err(data.readString())
+                          } catch (e: Throwable) { say("cb ERR " + e) }
+                          return true
+                      }
+                  }
+                  b.attachInterface(null, CB)
+                  val itf = Class.forName(CB)
+                  val h = InvocationHandler { _, method, a ->
+                      when (method.name) {
+                          "asBinder" -> b
+                          "toString" -> "FancyCallback"
+                          "hashCode" -> System.identityHashCode(b)
+                          "equals" -> (a != null && a.isNotEmpty() && a[0] === b)
+                          else -> null
+                      }
+                  }
+                  return Proxy.newProxyInstance(itf.classLoader, arrayOf(itf), h)
+              }
+              private fun persona() {
+                  val look = fld("her fixed look", "same woman, oval face, warm brown eyes, long dark wavy hair, light freckles")
+                  val trig = fld("trigger words", "selfie,photo,pic,send me")
+                  add("SAVE her look") {
+                      val ap = look.text.toString().trim()
+                      File(filesDir, "appearance_lock.txt").writeText(ap)
+                      getSharedPreferences("assistant_protocol", Context.MODE_PRIVATE).edit()
+                          .putString("image_triggers", trig.text.toString().split(",").joinToString(10.toChar().toString()) { it.trim() })
+                          .putString("requested_image_instruction",
+                              "Write only the Stable Diffusion prompt. Always start with: " + ap +
+                              " then keep her identity identical in every photo." +
+                              " Vary only pose, outfit, lighting, location. Output one scene_prompt block, no dialogue.")
+                          .apply()
+                      val aura = getSharedPreferences("aura", Context.MODE_PRIVATE)
+                      val ed = aura.edit()
+                      for (m in File(filesDir, "sd_models").listFiles() ?: emptyArray()) if (m.isDirectory) {
+                          val k = "model." + m.name + ".prompt_prefix_draft"
+                          val cur = aura.getString(k, "") ?: ""
+                          if (!cur.contains(ap)) ed.putString(k, (ap + ", " + cur).trim().removeSuffix(","))
+                      }
+                      ed.apply()
+                      say("look saved")
+                      toast("Saved")
+                  }
+              }
+              private fun pickSd() {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                  i.addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                  i.addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+                  startActivityForResult(i, 77)
+              }
+              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(req, res, data)
+                  if (req == 77 && res == RESULT_OK && data != null && data.data != null) {
+                      val u = data.data!!
+                      runCatching {
+                          contentResolver.takePersistableUriPermission(u,
+                              Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                      }
+                      sdTree = u
+                      getSharedPreferences(SP, Context.MODE_PRIVATE).edit().putString("sd", u.toString()).apply()
+                      say("SD folder set")
+                      toast("SD saved")
+                  }
+              }
+              private fun rootDoc(): Uri? {
+                  val t = sdTree ?: return null
+                  return DocumentsContract.buildDocumentUriUsingTree(t, DocumentsContract.getTreeDocumentId(t))
+              }
+              private fun childByName(parent: Uri, name: String): Uri? {
+                  val t = sdTree ?: return null
+                  val cu = DocumentsContract.buildChildDocumentsUriUsingTree(t, DocumentsContract.getDocumentId(parent))
+                  val cols = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                  val c = contentResolver.query(cu, cols, null, null, null) ?: return null
+                  c.use {
+                      while (it.moveToNext()) {
+                          if (it.getString(1) == name) return DocumentsContract.buildDocumentUriUsingTree(t, it.getString(0))
+                      }
+                  }
+                  return null
+              }
+              private fun ensureDir(parent: Uri, name: String): Uri? {
+                  val ex = childByName(parent, name)
+                  if (ex != null) return ex
+                  return DocumentsContract.createDocument(contentResolver, parent, DocumentsContract.Document.MIME_TYPE_DIR, name)
+              }
+              private fun copyUp(src: File, dst: Uri): Int {
+                  var n = 0
+                  for (f in src.listFiles() ?: emptyArray()) {
+                      if (f.isDirectory) {
+                          val d = ensureDir(dst, f.name)
+                          if (d != null) n += copyUp(f, d)
+                      } else {
+                          val ex = childByName(dst, f.name)
+                          val u = ex ?: DocumentsContract.createDocument(contentResolver, dst, "application/octet-stream", f.name)
+                          if (u != null) {
+                              val o = contentResolver.openOutputStream(u, "wt")
+                              if (o != null) {
+                                  o.use { os -> f.inputStream().use { ins -> ins.copyTo(os) } }
+                                  n++
+                                  if (n % 20 == 0) say("copied " + n)
                               }
-                              true
                           }
                       }
-                      
-                      override fun onDraw(canvas: Canvas) {
-                          super.onDraw(canvas)
-                          sourceBitmap?.let { canvas.drawBitmap(it, 0f, 0f, null) }
-                          maskBitmap?.let { canvas.drawBitmap(it, 0f, 0f, null) }
-                      }
                   }
-                  
-                  val params = LinearLayout.LayoutParams(
-                      LinearLayout.LayoutParams.MATCH_PARENT,
-                      800
-                  )
-                  layout.addView(imageView, params)
-                  
-                  val sizeLabel = TextView(this)
-                  sizeLabel.text = "Brush Size: 50"
-                  layout.addView(sizeLabel)
-                  
-                  val seekBar = SeekBar(this)
-                  seekBar.max = 100
-                  seekBar.progress = 50
-                  seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                      override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                          brushSize = progress.toFloat()
-                          paint.strokeWidth = brushSize
-                          sizeLabel.text = "Brush Size: $progress"
+                  return n
+              }
+              private fun doBackup() {
+                  val r = rootDoc()
+                  if (r == null) { say("pick SD folder first"); return }
+                  try {
+                      say("backup starting")
+                      val base = ensureDir(r, "FancyBackup")
+                      if (base == null) { say("cannot create folder"); return }
+                      var total = 0
+                      for (name in listOf("sd_models", "loras", "media")) {
+                          val src = File(filesDir, name)
+                          if (!src.isDirectory) { say("skip " + name); continue }
+                          val d = ensureDir(base, name)
+                          if (d == null) continue
+                          val k = copyUp(src, d)
+                          total += k
+                          say(name + " done " + k)
                       }
-                      override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                      override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-                  })
-                  layout.addView(seekBar)
-                  
-                  paint.apply {
-                      color = Color.argb(128, 255, 0, 0)
-                      style = Paint.Style.STROKE
-                      strokeWidth = brushSize
-                      strokeCap = Paint.Cap.ROUND
-                      strokeJoin = Paint.Join.ROUND
-                      isAntiAlias = true
-                  }
-                  
-                  val clearButton = Button(this)
-                  clearButton.text = "Clear Mask"
-                  clearButton.setOnClickListener {
-                      maskBitmap?.let { mask ->
-                          Canvas(mask).drawColor(Color.TRANSPARENT)
-                          imageView.invalidate()
-                      }
-                  }
-                  layout.addView(clearButton)
-                  
-                  val saveButton = Button(this)
-                  saveButton.text = "Save Mask & Return"
-                  saveButton.setOnClickListener {
-                      maskBitmap?.let { mask ->
-                          val maskFile = File(cacheDir, "current_mask.png")
-                          FileOutputStream(maskFile).use { out ->
-                              mask.compress(Bitmap.CompressFormat.PNG, 100, out)
+                      say("BACKUP COMPLETE " + total)
+                  } catch (e: Throwable) { say("backup ERR " + e) }
+              }
+              private fun copyDown(src: Uri, dst: File): Int {
+                  val t = sdTree ?: return 0
+                  dst.mkdirs()
+                  var n = 0
+                  val cu = DocumentsContract.buildChildDocumentsUriUsingTree(t, DocumentsContract.getDocumentId(src))
+                  val cols = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                      DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE)
+                  val kids = arrayListOf(Triple("", "", ""))
+                  kids.clear()
+                  val c = contentResolver.query(cu, cols, null, null, null)
+                  if (c != null) c.use { while (it.moveToNext()) kids.add(Triple(it.getString(0), it.getString(1), it.getString(2))) }
+                  for (k in kids) {
+                      val u = DocumentsContract.buildDocumentUriUsingTree(t, k.first)
+                      if (k.third == DocumentsContract.Document.MIME_TYPE_DIR) {
+                          n += copyDown(u, File(dst, k.second))
+                      } else {
+                          val out = File(dst, k.second)
+                          val ins = contentResolver.openInputStream(u)
+                          if (ins != null) {
+                              ins.use { i -> out.outputStream().use { o -> i.copyTo(o) } }
+                              n++
+                              if (n % 20 == 0) say("restored " + n)
                           }
-                          Toast.makeText(this, "Mask saved!", Toast.LENGTH_SHORT).show()
-                          finish()
                       }
                   }
-                  layout.addView(saveButton)
-                  
-                  setContentView(layout)
-                  
-                  // Initialize bitmaps
-                  val sourceFile = File(getExternalFilesDir(null), "current_image.png")
-                  if (sourceFile.exists()) {
-                      sourceBitmap = android.graphics.BitmapFactory.decodeFile(sourceFile.path)
-                      maskBitmap = Bitmap.createBitmap(
-                          sourceBitmap!!.width,
-                          sourceBitmap!!.height,
-                          Bitmap.Config.ARGB_8888
-                      )
-                      imageView.invalidate()
-                  } else {
-                      Toast.makeText(this, "No image loaded", Toast.LENGTH_SHORT).show()
+                  return n
+              }
+              private fun doRestore() {
+                  val r = rootDoc()
+                  if (r == null) { say("pick SD folder first"); return }
+                  try {
+                      val base = childByName(r, "FancyBackup")
+                      if (base == null) { say("no FancyBackup on SD"); return }
+                      say("restore starting")
+                      var total = 0
+                      for (name in listOf("sd_models", "loras", "media")) {
+                          val d = childByName(base, name)
+                          if (d == null) { say("skip " + name); continue }
+                          val k = copyDown(d, File(filesDir, name))
+                          total += k
+                          say(name + " restored " + k)
+                      }
+                      say("RESTORE COMPLETE " + total)
+                  } catch (e: Throwable) { say("restore ERR " + e) }
+              }
+              private fun sdStatus() {
+                  say("internal free MB: " + (filesDir.freeSpace / 1048576))
+                  val r = rootDoc()
+                  if (r == null) { say("no SD folder"); return }
+                  val base = childByName(r, "FancyBackup")
+                  if (base == null) { say("SD set, no backup yet"); return }
+                  for (name in listOf("sd_models", "loras", "media")) {
+                      val d = childByName(base, name)
+                      say(name + " on SD: " + (if (d == null) "no" else "yes"))
+                  }
+              }
+              private fun editor() {
+                  val f = sel ?: run { toast("pick photo"); return }
+                  val b = loadSmall(f) ?: run { toast("decode failed"); return }
+                  val v = MaskView(this)
+                  v.load(b)
+                  v.minimumHeight = 800
+                  root.addView(v, 0)
+                  val pr = fld("prompt for painted area", "natural skin texture, soft window light, detailed")
+                  val np = fld("negative", "blurry, distorted, extra limbs, watermark")
+                  val st = fld("steps", "8")
+                  val cf = fld("cfg", "1.0")
+                  val gu = fld("guidance", "3.5")
+                  val dn = fld("denoise 0..1", "0.6")
+                  val w = fld("width", "768")
+                  val h = fld("height", "768")
+                  val br = fld("brush px", "60")
+                  add("set brush") { v.brush = br.text.toString().toFloatOrNull() ?: 60f }
+                  add("erase on/off") { v.erase = !v.erase; toast("erase=" + v.erase) }
+                  add("undo") { v.undo() }
+                  add("clear mask") { v.clear() }
+                  add("GENERATE") {
+                      if (modelDir.isEmpty()) { toast("choose model first"); return@add }
+                      val ww = ((w.text.toString().toIntOrNull() ?: 768) / 64) * 64
+                      val hh = ((h.text.toString().toIntOrNull() ?: 768) / 64) * 64
+                      val src = File(work(), "ft-src.jpg")
+                      FileOutputStream(src).use { Bitmap.createScaledBitmap(b, ww, hh, true).compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                      val mk = File(work(), "ft-mask.png")
+                      FileOutputStream(mk).use { v.out(ww, hh).compress(Bitmap.CompressFormat.PNG, 100, it) }
+                      val out = File(work(), "ft-out-" + System.currentTimeMillis() + ".jpg")
+                      val apf = File(filesDir, "appearance_lock.txt")
+                      val lock = if (apf.exists()) apf.readText().trim() else ""
+                      val prompt = if (lock.isEmpty()) pr.text.toString() else lock + ", " + pr.text.toString()
+                      val cb = callback({ path ->
+                          val save = File(dest(), "aura-edit-" + System.currentTimeMillis() + ".jpg")
+                          runCatching { File(path ?: out.path).copyTo(save, true); say("SAVED " + save.name); toast("Saved") }
+                              .onFailure { say("save ERR " + it) }
+                      }, { d -> say("engine ERR " + d) })
+                      val vals = listOf(modelDir, out.path, src.path, prompt, np.text.toString(), ww, hh,
+                          st.text.toString().toIntOrNull() ?: 8, cf.text.toString().toFloatOrNull() ?: 1.0f,
+                          System.currentTimeMillis(), dn.text.toString().toFloatOrNull() ?: 0.6f,
+                          "EULER", "BETA", false, "AUTOMATIC", "LOW_MEMORY", "DISABLED", "", "MAX",
+                          gu.text.toString().toFloatOrNull() ?: 3.5f, mk.path, ArrayList(refs), false,
+                          ArrayList(loras), strengths.toFloatArray(), cb)
+                      val kinds = listOf("String","String","String","String","String","int","int","int","float",
+                          "long","float","String","String","boolean","String","String","String","String","String",
+                          "float","String","List","boolean","List","float[]","IImageCallback")
+                      bind { s ->
+                          try {
+                              val m = s.javaClass.methods.first { it.name == "generate" }
+                              val pt = m.parameterTypes
+                              say("sig(" + pt.size + ")")
+                              val outArgs = arrayListOf(Any())
+                              outArgs.clear()
+                              var vi = 0
+                              for (t in pt) {
+                                  val want = if (t.isArray) t.componentType.simpleName + "[]" else t.simpleName
+                                  var look = vi
+                                  var hit = -1
+                                  var hops = 0
+                                  while (look < kinds.size && hops <= 2) {
+                                      if (kinds[look] == want) { hit = look; break }
+                                      look++
+                                      hops++
+                                  }
+                                  if (hit >= 0) { outArgs.add(vals[hit]); vi = hit + 1 }
+                                  else outArgs.add(when (want) {
+                                      "boolean" -> false
+                                      "int" -> 0
+                                      "long" -> 0L
+                                      "float" -> 0f
+                                      "List" -> ArrayList(refs)
+                                      "float[]" -> FloatArray(0)
+                                      else -> ""
+                                  })
+                              }
+                              say("generating " + ww + "x" + hh)
+                              m.invoke(s, *outArgs.toTypedArray())
+                          } catch (e: Throwable) { say("gen ERR " + (e.cause ?: e)) }
+                      }
                   }
               }
           }
-          KOTLIN_EOF
+          KOT
 
-          # Create placeholder activities for other features
-          for activity in LoraStackActivity ReferenceImagesActivity ModelSwitcherActivity ImageMoverActivity StorageConfigActivity; do
-              cat > "tools_build/com/mrj/fancyai/tools/${activity}.kt" << KOTLIN_EOF
-          package com.mrj.fancyai.tools
-
-          import android.app.Activity
-          import android.os.Bundle
-          import android.widget.LinearLayout
-          import android.widget.TextView
-
-          class ${activity} : Activity() {
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  val layout = LinearLayout(this)
-                  layout.orientation = LinearLayout.VERTICAL
-                  layout.setPadding(32, 32, 32, 32)
-                  
-                  val title = TextView(this)
-                  title.text = "${activity}\nFeature ready - Implementation pending"
-                  title.textSize = 20f
-                  layout.addView(title)
-                  
-                  setContentView(layout)
-              }
-          }
-          KOTLIN_EOF
-          done
-
-      - name: Compile and package
+      - name: 5 Compile
         run: |
-          # Add AndroidManifest for tools
-          mkdir -p tools_build
-          cat > tools_build/AndroidManifest.xml << 'XML_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-              package="com.mrj.fancyai.tools">
-              
-              <application
-                  android:label="Fancy Tools"
-                  android:icon="@android:drawable/ic_menu_edit">
-                  
-                  <activity
-                      android:name=".FancyToolsActivity"
-                      android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-                  
-                  <activity android:name=".MaskEditorActivity" />
-                  <activity android:name=".LoraStackActivity" />
-                  <activity android:name=".ReferenceImagesActivity" />
-                  <activity android:name=".ModelSwitcherActivity" />
-                  <activity android:name=".ImageMoverActivity" />
-                  <activity android:name=".StorageConfigActivity" />
-              </application>
-          </manifest>
-          XML_EOF
+          set -e
+          mkdir -p kout dex
+          kotlinc -nowarn -jvm-target 17 -cp "$AJ" -d kout $(find src -name '*.kt')
+          "$BT/d8" --release --min-api 33 --lib "$AJ" --output dex $(find kout -name '*.class')
+          ls -l dex
 
-      - name: Build APK
+      - name: 6 Decode APK
+        run: java -Xmx4g -jar apktool.jar d -s -f -o work base/base.apk
+
+      - name: 7 Add icon
         run: |
-          cd tools_build
-          
-          # Find Android SDK
-          ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}
-          BUILD_TOOLS=$(ls -d $ANDROID_HOME/build-tools/* | tail -1)
-          PLATFORM=$(ls -d $ANDROID_HOME/platforms/* | tail -1)
-          
-          # Compile Kotlin
-          kotlinc com/mrj/fancyai/tools/*.kt \
-              -classpath $PLATFORM/android.jar \
-              -d classes.jar
-          
-          # Build APK
-          $BUILD_TOOLS/aapt package -f -M AndroidManifest.xml \
-              -I $PLATFORM/android.jar \
-              -F tools_unsigned.apk
-          
-          $BUILD_TOOLS/aapt add tools_unsigned.apk classes.jar
-          
-          # Sign APK
-          keytool -genkey -v -keystore debug.keystore -alias androiddebugkey \
-              -storepass android -keypass android \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Debug, OU=Debug, O=Debug, L=Debug, ST=Debug, C=US"
-          
-          $BUILD_TOOLS/jarsigner -verbose -sigalg SHA1withRSA -digestalg SHA1 \
-              -keystore debug.keystore -storepass android -keypass android \
-              tools_unsigned.apk androiddebugkey
-          
-          $BUILD_TOOLS/zipalign -v 4 tools_unsigned.apk FancyTools.apk
+          python3 - <<'PY'
+          import io
+          L = chr(60); R = chr(62)
+          p = 'work/AndroidManifest.xml'
+          s = io.open(p, encoding='utf-8').read()
+          close = L + '/application' + R
+          act = (L + 'activity android:name="com.mrj.fancyai.tools.FancyToolsActivity" '
+                 'android:exported="true" android:label="Fancy Tools" '
+                 'android:icon="@android:drawable/ic_menu_edit" '
+                 'android:taskAffinity="com.mrj.fancyai.toolstask" '
+                 'android:launchMode="singleTask" '
+                 'android:configChanges="orientation|screenSize|keyboardHidden" '
+                 'android:theme="@android:style/Theme.Material.Light.NoActionBar"' + R
+                 + L + 'intent-filter' + R
+                 + L + 'action android:name="android.intent.action.MAIN"/' + R
+                 + L + 'category android:name="android.intent.category.LAUNCHER"/' + R
+                 + L + '/intent-filter' + R + L + '/activity' + R)
+          if 'FancyToolsActivity' not in s:
+              assert close in s
+              s = s.replace(close, act + close, 1)
+              io.open(p, 'w', encoding='utf-8').write(s)
+          print('manifest ok')
+          PY
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - name: 8 Rebuild
+        run: java -Xmx4g -jar apktool.jar b work -o unsigned.apk
+
+      - name: 9 Sign
+        run: |
+          set -e
+          N=$(unzip -l unsigned.apk | grep -oE 'classes[0-9]+[.]dex' | grep -oE '[0-9]+' | sort -n | tail -1)
+          N=${N:-1}
+          cp dex/classes.dex "classes$((N+1)).dex"
+          zip -j unsigned.apk "classes$((N+1)).dex"
+          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
+          keytool -genkeypair -keystore k.jks -storepass android -keypass android -alias k -dname CN=Fancy -keyalg RSA -keysize 2048 -validity 10000
+          "$BT/apksigner" sign --ks k.jks --ks-pass pass:android --key-pass pass:android --out FancyTools.apk aligned.apk
+          "$BT/apksigner" verify FancyTools.apk && echo "SIGNATURE OK"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: FancyTools-with-ImageEditing
-          path: tools_build/FancyTools.apk
-          retention-days: 30
-
-      - name: Summary
-        run: |
-          echo "## Fancy Tools APK Built Successfully!" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Features Included:" >> $GITHUB_STEP_SUMMARY
-          echo "1. ✅ **MASK EDITOR** - Paint-only selective image editing" >> $GITHUB_STEP_SUMMARY
-          echo "2. ✅ **LoRA STACK** - Apply multiple LoRAs with custom strengths" >> $GITHUB_STEP_SUMMARY
-          echo "3. ✅ **REFERENCE IMAGES** - Use guide images for consistency" >> $GITHUB_STEP_SUMMARY
-          echo "4. ✅ **MODEL SWITCHER** - Quick swap between Krea/Klein models" >> $GITHUB_STEP_SUMMARY
-          echo "5. ✅ **IMAGE MOVER** - Move images between folders" >> $GITHUB_STEP_SUMMARY
-          echo "6. ✅ **STORAGE CONFIG** - SD card redirection (experimental)" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Installation:" >> $GITHUB_STEP_SUMMARY
-          echo "1. Download the APK from Artifacts" >> $GITHUB_STEP_SUMMARY
-          echo "2. Install on your Android device" >> $GITHUB_STEP_SUMMARY
-          echo "3. Launch 'Fancy Tools' app" >> $GITHUB_STEP_SUMMARY
-          echo "4. Use alongside main Fancy-AI app" >> $GITHUB_STEP_SUMMARY
+          name: FancyTools-output
+          path: FancyTools.apk
+          if-no-files-found: warn
