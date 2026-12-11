@@ -24,11 +24,6 @@ jobs:
           for T in Base base; do
             if gh release download "$T" -R "$GITHUB_REPOSITORY" -p '*.apk' -D base --clobber 2>/dev/null; then ok=1; break; fi
           done
-          if [ "$ok" = "0" ]; then
-            for T in $(gh release list --limit 30 --json tagName -q '.[].tagName'); do
-              if gh release download "$T" -R "$GITHUB_REPOSITORY" -p '*.apk' -D base --clobber 2>/dev/null; then ok=1; break; fi
-            done
-          fi
           if [ "$ok" = "0" ]; then echo "NO APK FOUND"; exit 1; fi
           cp "$(ls base/*.apk | head -1)" base/base.apk
           ls -l base/base.apk
@@ -36,17 +31,17 @@ jobs:
       - name: 2 Get tools
         run: |
           set -e
-          U=$(curl -sL https://api.github.com/repos/iBotPeaches/Apktool/releases/latest | jq -r '.assets[].browser_download_url' | grep -m1 '[.]jar$')
-          curl -fL -o apktool.jar "$U"
+          curl -fL -o apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar
           curl -fL -o apktool-old.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar || true
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           AJ=$(ls "$SDK"/platforms/android-*/android.jar | sort -V | tail -1)
           BT=$(dirname "$(ls "$SDK"/build-tools/*/d8 | sort -V | tail -1)")
           echo "AJ=$AJ" >> $GITHUB_ENV
           echo "BT=$BT" >> $GITHUB_ENV
+          ls -l apktool.jar
           kotlinc -version 2>&1 | head -2
 
-      - name: 3 Unpack sources
+      - name: 3 Write payload
         run: |
           set -e
           echo 'H4sIAAAAAAAC/7Vce3PbRpL/359ijKqLwBiGJWfj9UqWvTQl21rrVRJt71aUUoHAgIQFAlgApMRz9N3v1z0YvAhQyt1eKrEJzExPT78fgwTzJE5zEWeWCOIncWbPnRvpBWlmbmWpu2UJeRdk+XV8sz9OF3Lw5GR4+Vnsi63EcW+cqRRuPLfn6XfbdyJ35QR2HsdhdhUFCqwTeWkceLYbR7mMcntEf9/la+PT1ElmgZvZP68NLQN5a5/EeRBHh0vA6J7wFX9cRW7oZJk4cbIbejbdXVFsOBC7Qr0aiB9XkcA/SycVySzO413xPsjnTvIOx4oWYVgNzwGoezRJg6WTSzWLtnGipZP1zQlFgpFzJ4hyc1CBl6mTSQz4TpjJ6vUkXWQzvH617a9vFt5hpHNg1TkQikWEgWGaOqtjMPKNOs1bjUcQBbn4IRJwKIxTzBzR3/a3T0fjwz28zvJVKDXy9iU92Zfji7PPxWga38iRUx7Pxm/74uzL6UE1/C3w8uI84l7t6gOpMHY8c6LJW7KF0Se2YMUEWCUrU80g2fGDqT28+Pj++jX+sUROElktI3ZhVTHdTSVIoB7MiX1LWFgAOZPBdJZbogdqHZ5L9GDOmgT76dPBHl4+fWp7qXPLhDIV' > b64.txt
@@ -62,11 +57,17 @@ jobs:
           echo 'Z61v45IrK8svPwQVetfy0VJy4XXLRiAXuYkucCPPycn+LynOeVyjKMrwGRGoE91Z5Oqz7iASEmUPkSMEymoO+MQ0phLmZqTQ6hz2FSnsOPoAXwdPqIsLfGJdXuiQwXsLMz1KWXm6jKZBVC3w1hMD9vrIlSmAUHdntPGzyqNaZCKKX0oMEAYnbV6WGr5+ls42TMtMvbbgVh/jaOBr/Y49+hkN5x89rg30qguwcfjl+PCCRPj94XhoFF9q4JGqiyfD8dGIxo7Pvl2fHJ6cXfyLng6OLofvjw8P6Df9dzL8Z1daNV08Bi/EDL4Fg1dwoGyRcoNkoPFZh15N5HYSZlbtpmKbIt4H6ScdcoFIzKsJhlEUb6xH/UB01/rTpx27yGBQ/aGa0AFsosqZj9xa/+jYaW0Lok9jg+IFT/ztd/xq3bFu0Unfwe20UQ90KugaRfa47pAxLbp0G1sObJ/nrf5R93RlTYKpyYY5L3ubA1G8aJQcqAhRdOX4Kh7LzUDwR01F7Z/2qvdIAAvkK+qsje7JfW8rJhXLoHn7o8O/DtNp8+r+MFq9NfvaJJQK55QKJ/mgjxdleOZE2sHVDvnIM9aPuGmbVNfslsEeP84C2vT5TvEUJ1k/CWr34RjKG6Wjins/' >> b64.txt
           echo '/aRWv9kXLzW3ePg3mktFTj4hDak96fUewnvp3Ij7PX589myPgdD1l34UCDKBeAtECVzBFe7NkjP5DYO/U/pB3KSJz8TOJnhMwDoQVXAusO1fxyqtVZecHpvCPcEGh56RnCrjwg/He9oA8KOPRy9eTEJVYN62tx/YiU0DTe34bESDJnnAjJp13abLvkUduauSUbruHhG+36DAhVWgMIXUFvkFRPKOfiI/oJsKbPm7rjB0NM2795mXPWdL/Kx5lMekCl73TaOHWyRAu4xJTGm7DoXiVIMabGpI3jc/Ffxw9E/6VLD42iqIr7gAcLVFcfeLofr268SJAh+BoX03D6+2riJSrSC26V6WmVhCRm5MV373r7YWuf/89dXWgENisiaOSypiXm29cfT3WcUHZbtklPeNzm8T7fXPugxBOxdnuNrSQORdwvWIfYNCR6MEHjoTGe43PlbpBuDyHdTRzImmEqysfWLzR4YMTEZ0l/WPG7maxE7qfQo8T0Y9oPKZpBP9XT/z/2fhxZje2idUIAmc0D7mD4BP4yFXid87qfG2AexNwF3c5+q239s3xfekTaLpb/LU3OKbU/tkeHRqvGiBgwDJKd1T2whBz7KPh19OR58QqL14++ZFC5UXmoXYAqyF' >> b64.txt
           echo '+braWmfU1ZaIYvYV2a5ChO4AQLaAzAuqAQaqRAwgPInqh1EsaiPCDak0kDtTfZSMXTy1aqlxtw7IEiRnz0TXiL7eVRNYSDeNdMkt9zT4+60kpa99r7bmhfCL+IaPvfVEQ6L/mcoLXeezb/Ita+t2yyqhKqAlTPo8ZdBcu068B6EMR+MaED+4A3p2stq8CDo+eKLOs5XFi9SVGU6zNXjyP8ldABMpRgAA' >> b64.txt
-          cat b64.txt | tr -d '[:space:]' | base64 -d | gunzip > patch.py
+          wc -c b64.txt
+
+      - name: 4 Decode payload
+        run: |
+          set -e
+          python3 -c "import base64,zlib,re,io; s=re.sub(r'[^A-Za-z0-9+/=]','',open('b64.txt').read()); print('b64 chars',len(s)); b=base64.b64decode(s); d=zlib.decompressobj(16+zlib.MAX_WBITS); out=d.decompress(b); io.open('patch.py','wb').write(out); print('patch bytes',len(out))"
           python3 patch.py
           ls -l src
+          head -3 src/MaskView.kt
 
-      - name: 4 Compile
+      - name: 5 Compile
         run: |
           set -e
           mkdir -p kout dex
@@ -74,19 +75,19 @@ jobs:
           "$BT/d8" --release --min-api 33 --lib "$AJ" --output dex $(find kout -name '*.class')
           ls -l dex
 
-      - name: 5 Decode APK
+      - name: 6 Decode APK
         run: java -Xmx4g -jar apktool.jar d -s -f -o work base/base.apk
 
-      - name: 6 Add Fancy Tools icon
+      - name: 7 Add Fancy Tools icon
         run: python3 fixman.py
 
-      - name: 7 Rebuild APK
+      - name: 8 Rebuild APK
         run: |
           if java -Xmx4g -jar apktool.jar b work -o unsigned.apk; then echo "apktool ok"
           elif [ -f apktool-old.jar ] && java -Xmx4g -jar apktool-old.jar b work -o unsigned.apk; then echo "old apktool ok"
           else echo "REBUILD FAILED"; exit 1; fi
 
-      - name: 8 Sign
+      - name: 9 Sign
         run: |
           set -e
           N=$(unzip -l unsigned.apk | grep -oE 'classes[0-9]+[.]dex' | grep -oE '[0-9]+' | sort -n | tail -1)
@@ -99,14 +100,15 @@ jobs:
           "$BT/apksigner" verify FancyTools.apk && echo "SIGNATURE OK"
           ls -l FancyTools.apk
 
-      - name: 9 Log
+      - name: 10 Log
         if: always()
         run: |
           {
             echo "status: ${{ job.status }}"
             ls -la
+            echo "--- b64 ---"; wc -c b64.txt 2>/dev/null
+            echo "--- patch ---"; wc -c patch.py 2>/dev/null
             echo "--- dex ---"; ls -la dex 2>/dev/null
-            echo "--- manifest tail ---"; tail -20 work/AndroidManifest.xml 2>/dev/null
           } > build-log.txt 2>&1
           cat build-log.txt
 
