@@ -1,0 +1,255 @@
+name: Build Fancy Tools Mask
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Get base APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p base
+          gh release download base -R "$GITHUB_REPOSITORY" -p '*.apk' -D base --clobber
+      - name: Get apktool
+        run: |
+          U=$(curl -sL https://api.github.com/repos/iBotPeaches/Apktool/releases/latest | jq -r '.assets[].browser_download_url' | grep -m1 '\.jar$')
+          curl -sL -o apktool.jar "$U"
+      - name: Write sources
+        run: |
+          mkdir -p src
+          cat > src/MaskView.kt <<'KOT'
+          package com.mrj.fancyai.tools
+          import android.content.Context
+          import android.graphics.*
+          import android.view.MotionEvent
+          import android.view.View
+          class MaskView(c: Context) : View(c) {
+              var photo: Bitmap? = null
+              var mask: Bitmap? = null
+              private var mc: Canvas? = null
+              private val p = Paint().apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeWidth = 60f }
+              var erase = false
+              var brush = 60f
+              private var lx = 0f
+              private var ly = 0f
+              private val un = ArrayList<Bitmap>()
+              fun load(b: Bitmap) {
+                  photo = b.copy(Bitmap.Config.ARGB_8888, true)
+                  mask = Bitmap.createBitmap(b.width, b.height, Bitmap.Config.ARGB_8888)
+                  mc = Canvas(mask!!); mc!!.drawColor(Color.BLACK); un.clear(); invalidate()
+              }
+              fun undo() { if (un.isNotEmpty()) { val b = un.removeAt(un.size - 1)
+                  mask = b.copy(Bitmap.Config.ARGB_8888, true); mc = Canvas(mask!!); invalidate() } }
+              fun clear() { mc?.drawColor(Color.BLACK); invalidate() }
+              fun out(w: Int, h: Int): Bitmap { return Bitmap.createScaledBitmap(mask!!, w, h, true) }
+              override fun onDraw(cv: Canvas) {
+                  val ph = photo ?: return
+                  val s = Math.min(width.toFloat() / ph.width, height.toFloat() / ph.height)
+                  val m = Matrix(); m.postScale(s, s)
+                  m.postTranslate((width - ph.width * s) / 2f, (height - ph.height * s) / 2f)
+                  cv.drawBitmap(ph, m, null)
+                  val ov = Bitmap.createScaledBitmap(mask!!, ph.width, ph.height, true)
+                  cv.drawBitmap(ov, m, Paint().apply { alpha = 130
+                      colorFilter = PorterDuffColorFilter(Color.RED, PorterDuff.Mode.SRC_IN) })
+              }
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  val ph = photo ?: return false
+                  val s = Math.min(width.toFloat() / ph.width, height.toFloat() / ph.height)
+                  val x = (e.x - (width - ph.width * s) / 2f) / s
+                  val y = (e.y - (height - ph.height * s) / 2f) / s
+                  p.strokeWidth = brush; p.color = if (erase) Color.BLACK else Color.WHITE
+                  if (e.action == MotionEvent.ACTION_DOWN) {
+                      mask?.let { un.add(it.copy(Bitmap.Config.ARGB_8888, false)) }
+                      if (un.size > 8) un.removeAt(0)
+                      lx = x; ly = y; mc?.drawPoint(x, y, p)
+                  } else if (e.action == MotionEvent.ACTION_MOVE) {
+                      mc?.drawLine(lx, ly, x, y, p); lx = x; ly = y
+                  }
+                  invalidate(); return true
+              }
+          }
+          KOT
+          cat > src/FancyToolsActivity.kt <<'KOT'
+          package com.mrj.fancyai.tools
+          import android.app.Activity
+          import android.content.ComponentName
+          import android.content.Intent
+          import android.content.ServiceConnection
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.os.IBinder
+          import android.widget.*
+          import com.mrj.fancyai.service.IImageCallback
+          import com.mrj.fancyai.service.IImageService
+          import java.io.File
+          import java.io.FileOutputStream
+          class FancyToolsActivity : Activity() {
+              private lateinit var root: LinearLayout
+              private lateinit var log: TextView
+              private var sel: File? = null
+              private var target = "Generated"
+              private var modelDir = ""
+              private var mv: MaskView? = null
+              private var conn: ServiceConnection? = null
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  val sv = ScrollView(this); root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL; root.setPadding(20,20,20,20)
+                  sv.addView(root); setContentView(sv); title = "Fancy Tools"
+                  add("1  List Generated photos") { scan() }
+                  add("2  Choose her folder") { folders() }
+                  add("3  MOVE photo there") { move() }
+                  add("4  Free RAM (unload models)") { bind { it.unloadModels(); say("unloaded") } }
+                  add("5  Choose image model") { models() }
+                  add("6  MASK EDITOR") { editor() }
+                  log = TextView(this); log.setTextColor(Color.DKGRAY); root.addView(log)
+                  say("pick photo, model, then MASK EDITOR")
+              }
+              private fun say(t: String) { runOnUiThread { log.append(t + "\n") } }
+              private fun toast(t: String) { Toast.makeText(this, t, Toast.LENGTH_SHORT).show() }
+              private fun add(t: String, f: () -> Unit) {
+                  val b = Button(this); b.text = t
+                  b.setOnClickListener { try { f() } catch (e: Exception) { say("ERR " + e.message) } }
+                  root.addView(b)
+              }
+              private fun fld(h: String, v: String): EditText {
+                  val e = EditText(this); e.hint = h; e.setText(v); root.addView(e); return e
+              }
+              private fun media(): File { return File(filesDir, "media") }
+              private fun work(): File { return File(cacheDir, "image_service").apply { mkdirs() } }
+              private fun pics(d: File): List<File> {
+                  val a = d.listFiles() ?: return emptyList()
+                  return a.filter { it.isFile && it.extension.lowercase() in listOf("jpg","jpeg","png","webp") }
+                      .sortedByDescending { it.lastModified() }
+              }
+              private fun dest(): File {
+                  val d = if (target == "Generated") File(media(), "Generated")
+                          else File(File(media(), "characters"), target)
+                  d.mkdirs(); return d
+              }
+              private fun scan() { val l = pics(File(media(), "Generated")); say("Generated: " + l.size)
+                  for (i in 0 until minOf(l.size, 30)) { val f = l[i]
+                      add("[" + i + "] " + f.name) { sel = f; toast(f.name) } } }
+              private fun folders() { val cr = File(media(), "characters"); cr.mkdirs()
+                  add("-> Generated") { target = "Generated" }
+                  val a = cr.listFiles() ?: return
+                  for (d in a) if (d.isDirectory) add("-> " + d.name) { target = d.name; toast(d.name) } }
+              private fun move() { val f = sel ?: run { toast("pick photo"); return }
+                  val d = dest(); val b = f.nameWithoutExtension
+                  val fam = (f.parentFile.listFiles() ?: emptyArray()).filter { it.name.startsWith(b) }
+                  var n = 0
+                  for (x in fam) { val to = File(d, x.name)
+                      if (x.renameTo(to)) n++ else { x.copyTo(to, true); x.delete(); n++ } }
+                  say("moved " + n + " to " + target) }
+              private fun models() {
+                  val a = File(filesDir, "sd_models").listFiles() ?: return say("no models installed")
+                  for (d in a) if (d.isDirectory && !d.name.startsWith("."))
+                      add("MODEL " + d.name) { modelDir = d.path; toast(d.name) }
+              }
+              private fun bind(f: (IImageService) -> Unit) {
+                  conn?.let { runCatching { unbindService(it) } }
+                  val c = object : ServiceConnection {
+                      override fun onServiceConnected(n: ComponentName?, b: IBinder?) {
+                          try { f(IImageService.Stub.asInterface(b)) }
+                          catch (e: Exception) { say("ERR " + e.message) } }
+                      override fun onServiceDisconnected(n: ComponentName?) {}
+                  }
+                  conn = c
+                  val i = Intent(); i.setClassName(packageName, "com.mrj.fancyai.service.ImageService")
+                  if (!bindService(i, c, BIND_AUTO_CREATE)) say("bind failed")
+              }
+              private fun editor() {
+                  val f = sel ?: run { toast("pick photo"); return }
+                  val b = BitmapFactory.decodeFile(f.path) ?: run { toast("decode failed"); return }
+                  val v = MaskView(this); v.load(b); v.minimumHeight = 800
+                  root.addView(v, 0); mv = v
+                  val pr = fld("prompt for painted area", "natural skin texture, soft window light, detailed")
+                  val np = fld("negative", "blurry, distorted, extra limbs, watermark")
+                  val st = fld("steps", "8"); val cf = fld("cfg", "1.0")
+                  val gu = fld("guidance", "3.5"); val dn = fld("denoise 0..1", "0.6")
+                  val w = fld("width", "768"); val h = fld("height", "768")
+                  val br = fld("brush px", "60")
+                  add("set brush") { v.brush = br.text.toString().toFloatOrNull() ?: 60f }
+                  add("erase on/off") { v.erase = !v.erase; toast("erase=" + v.erase) }
+                  add("undo") { v.undo() }
+                  add("clear mask") { v.clear() }
+                  add("GENERATE") {
+                      if (modelDir.isEmpty()) { toast("choose a model (button 5)"); return@add }
+                      val ww = ((w.text.toString().toIntOrNull() ?: 768) / 64) * 64
+                      val hh = ((h.text.toString().toIntOrNull() ?: 768) / 64) * 64
+                      val src = File(work(), "ft-src.jpg")
+                      FileOutputStream(src).use { Bitmap.createScaledBitmap(b, ww, hh, true)
+                          .compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                      val mk = File(work(), "ft-mask.png")
+                      FileOutputStream(mk).use { v.out(ww, hh).compress(Bitmap.CompressFormat.PNG, 100, it) }
+                      val out = File(work(), "ft-out-" + System.currentTimeMillis() + ".jpg")
+                      val ap = File(filesDir, "appearance_lock.txt")
+                      val lock = if (ap.exists()) ap.readText().trim() else ""
+                      val prompt = if (lock.isEmpty()) pr.text.toString() else lock + ", " + pr.text.toString()
+                      bind { s ->
+                          say("generating " + ww + "x" + hh)
+                          s.generate(modelDir, out.path, src.path, prompt, np.text.toString(), ww, hh,
+                              st.text.toString().toIntOrNull() ?: 8,
+                              cf.text.toString().toFloatOrNull() ?: 1.0f,
+                              System.currentTimeMillis(),
+                              dn.text.toString().toFloatOrNull() ?: 0.6f,
+                              "EULER", "BETA", false, "AUTOMATIC", "LOW_MEMORY", "DISABLED", "", "MAX",
+                              gu.text.toString().toFloatOrNull() ?: 3.5f,
+                              mk.path, emptyList<String>(), false, emptyList<String>(), FloatArray(0),
+                              object : IImageCallback.Stub() {
+                                  override fun onProgress(p: Int) { say("progress " + p + "%") }
+                                  override fun onPreview(pv: Bitmap?) { pv?.recycle() }
+                                  override fun onComplete(path: String?, a: Int, c: Int) {
+                                      val save = File(dest(), "aura-edit-" + System.currentTimeMillis() + ".jpg")
+                                      runCatching { File(path ?: out.path).copyTo(save, true)
+                                          say("SAVED " + save.name); toast("Saved to " + target) }
+                                          .onFailure { say("save ERR " + it.message) } }
+                                  override fun onError(d: String?) { say("engine ERR " + d) }
+                              })
+                      }
+                  }
+              }
+          }
+          KOT
+      - name: Compile and inject
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          AJ="$SDK/platforms/android-35/android.jar"
+          BT="$SDK/build-tools/35.0.0"
+          mkdir -p aidl gen javac kout dex
+          cp -r image/src/main/aidl/* aidl/
+          "$BT/aidl" -Iaidl -ogen aidl/com/mrj/fancyai/service/IImageCallback.aidl
+          "$BT/aidl" -Iaidl -ogen aidl/com/mrj/fancyai/service/IImageService.aidl
+          javac -nowarn -cp "$AJ" -d javac $(find gen -name '*.java')
+          kotlinc -nowarn -cp "$AJ:javac" -d kout $(find src -name '*.kt')
+          "$BT/d8" --release --lib "$AJ" --output dex $(find javac kout -name '*.class')
+          java -jar apktool.jar d -s -f -o work base/*.apk
+          python3 - <<'PY'
+          p='work/AndroidManifest.xml'; s=open(p,encoding='utf-8').read()
+          act='''<activity android:name="com.mrj.fancyai.tools.FancyToolsActivity" android:exported="true" android:label="Fancy Tools" android:theme="@android:style/Theme.Material.Light.NoActionBar"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>'''
+          if 'FancyToolsActivity' not in s:
+              s=s.replace('</application>', act+'</application>',1); open(p,'w',encoding='utf-8').write(s)
+          print('manifest ok')
+          PY
+          java -jar apktool.jar b work -o unsigned.apk
+          N=$(unzip -l unsigned.apk | grep -oE 'classes[0-9]*\.dex' | sed 's/classes//; s/\.dex//' | sort -n | tail -1)
+          N=${N:-1}
+          cp dex/classes.dex "classes$((N+1)).dex"
+          zip -j unsigned.apk "classes$((N+1)).dex"
+          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
+          keytool -genkeypair -keystore k.jks -storepass android -keypass android -alias k -dname CN=Fancy -keyalg RSA -keysize 2048 -validity 10000
+          "$BT/apksigner" sign --ks k.jks --ks-pass pass:android --key-pass pass:android --out FancyTools.apk aligned.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FancyTools-Mask-APK
+          path: FancyTools.apk
